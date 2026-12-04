@@ -31,6 +31,7 @@ CLASS lcl_hu_cleanup DEFINITION FINAL CREATE PUBLIC.
     CONSTANTS mc_max_passes    TYPE i VALUE 5.
     CONSTANTS mc_block_size    TYPE i VALUE 1000.
     CONSTANTS mc_max_depth     TYPE i VALUE 50.
+    CONSTANTS mc_max_range_sql TYPE i VALUE 500.
 
     TYPES: BEGIN OF ty_s_cand,
              guid_hu    TYPE /scwm/guid_hu,
@@ -357,14 +358,37 @@ CLASS lcl_hu_cleanup IMPLEMENTATION.
     " eingefroren: das Auspacken der Kinder ändert CHANGED_AT der Eltern, wirft sie aber
     " nicht mehr aus dem Pool.
     " Direkt in die Hashed-Tabelle selektieren – keine Umkopie, keine Konvertierung je Zeile.
-    SELECT guid_hu, huident, created_at, changed_at
-      FROM /scwm/huhdr
-      WHERE lgnum   =  @mv_lgnum
-        AND vhi     =  @wmegc_vhi_real
-        AND huident IN @mt_r_huident
-        AND ( ( changed_at <> 0 AND changed_at <= @ms_cutoff-hu_ts )
-           OR ( changed_at  = 0 AND created_at <= @ms_cutoff-hu_ts ) )
-      INTO CORRESPONDING FIELDS OF TABLE @rt_pool.
+    " Große HU-Selektion (z. B. tausende Einzelwerte aus Excel) NICHT an die DB geben:
+    " die Range wird 1:1 in die SQL-Anweisung expandiert und kann deren Größenlimit
+    " sprengen (Dump). Dann ohne HU-Filter selektieren und in ABAP filtern –
+    " IN auf eine Range hat in ABAP kein Größenlimit und behält die volle
+    " Range-Semantik (BT, CP, E-Zeilen).
+    DATA lt_r_huident_sql TYPE ty_r_huident.
+
+    IF lines( mt_r_huident ) <= mc_max_range_sql.
+      lt_r_huident_sql = mt_r_huident.
+    ENDIF.
+
+    TRY.
+        SELECT guid_hu, huident, created_at, changed_at
+          FROM /scwm/huhdr
+          WHERE lgnum   =  @mv_lgnum
+            AND vhi     =  @wmegc_vhi_real
+            AND huident IN @lt_r_huident_sql
+            AND ( ( changed_at <> 0 AND changed_at <= @ms_cutoff-hu_ts )
+               OR ( changed_at  = 0 AND created_at <= @ms_cutoff-hu_ts ) )
+          INTO CORRESPONDING FIELDS OF TABLE @rt_pool.
+
+      CATCH cx_sy_open_sql_db INTO DATA(lx_sql).
+        ms_stats-errors += 1.
+        log_error( |Pool-Selektion fehlgeschlagen: { lx_sql->get_text( ) }| ).
+        rt_pool = VALUE #( ).
+        RETURN.
+    ENDTRY.
+
+    IF lt_r_huident_sql IS INITIAL AND mt_r_huident IS NOT INITIAL.
+      DELETE rt_pool WHERE huident NOT IN mt_r_huident.
+    ENDIF.
 
     ms_stats-db_selected = lines( rt_pool ).
     log_info( |Pool: { ms_stats-db_selected } HU(s) alt genug.| ).
@@ -532,12 +556,26 @@ CLASS lcl_hu_cleanup IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
 
-    " Schutz: kommt eine Wurzel ohne Mitglieder zurück (nur der Top selbst), hat
+    " Schutz 1: kommt eine Wurzel ohne Mitglieder zurück (nur der Top selbst), hat
     " HU_SELECT_GEN die Hierarchie nicht mitgeliefert → konservativ sperren
     LOOP AT mt_root ASSIGNING <ls_root> WHERE members <= 1.
       <ls_root>-all_empty = abap_false.
       ms_stats-errors += 1.
       log_error( |Hierarchie { <ls_root>-root_guid }: nur { <ls_root>-members } Mitglied gelesen, gesperrt.| ).
+    ENDLOOP.
+
+    " Schutz 2: die ermittelte Wurzel muss eine echte Top-HU sein. Liefert ET_HUTREE
+    " die Kette nach oben nicht vollständig, endet FIND_ROOT bei einer Zwischen-HU –
+    " dann würde nur ein Teilbaum geprüft und Bestand in der echten Top-HU oder in
+    " Geschwister-HUs übersehen → Hierarchie konservativ sperren
+    LOOP AT mt_root ASSIGNING <ls_root> WHERE all_empty = abap_true.
+      DATA(ls_top) = VALUE ty_s_hu_state( rt_hier[ guid_hu = <ls_root>-root_guid ] OPTIONAL ).
+      IF ls_top-top = abap_true AND ls_top-root_guid = <ls_root>-root_guid.
+        CONTINUE.
+      ENDIF.
+      <ls_root>-all_empty = abap_false.
+      ms_stats-errors += 1.
+      log_error( |Hierarchie { <ls_root>-root_guid }: Wurzel ist keine Top-HU, gesperrt.| ).
     ENDLOOP.
 
     log_info( |{ lines( lt_roots ) } Hierarchien gelesen ({ lines( rt_hier ) } HUs).| ).
@@ -560,6 +598,9 @@ CLASS lcl_hu_cleanup IMPLEMENTATION.
     " ROOT_GUID bleibt erhalten – die Hierarchie war bereits komplett leer (sonst wäre
     " das Kind nicht gelöscht worden), und eine Einzel-Lesung des Elternteils liefert
     " ggf. nicht die Kette nach oben.
+    " Aus demselben Grund PARENT_GUID behalten, wenn die Neulesung keinen Elternteil
+    " liefert – sonst würde bei 3+ Ebenen der Großelternteil nie in den nächsten Pass
+    " kommen (Echtlauf würde vom Testlauf abweichen).
     " Eltern, die nicht mehr gelesen werden (zwischenzeitlich gelöscht), verlieren
     " ihren Zustand und werden in PROCESS_PASS als "ohne Zustand" geloggt.
     DATA(lt_new) = read_hu_states( it_guid ).
@@ -575,7 +616,12 @@ CLASS lcl_hu_cleanup IMPLEMENTATION.
       IF sy-subrc <> 0.
         CONTINUE.
       ENDIF.
-      DATA(ls_upd) = VALUE ty_s_hu_state( BASE <ls_new> root_guid = <ls_old>-root_guid ).
+      DATA(ls_upd) = VALUE ty_s_hu_state(
+        BASE <ls_new>
+        root_guid   = <ls_old>-root_guid
+        parent_guid = COND #( WHEN <ls_new>-parent_guid IS INITIAL
+                              THEN <ls_old>-parent_guid
+                              ELSE <ls_new>-parent_guid ) ).
       MODIFY TABLE mt_states FROM ls_upd.
     ENDLOOP.
   ENDMETHOD.
@@ -742,6 +788,11 @@ CLASS lcl_hu_cleanup IMPLEMENTATION.
                 |TEST – { lines( lt_tanum ) } LB(s) würden storniert, HU würde gelöscht.| ).
       " Virtuell gelöscht merken, damit der nächste Pass das Elternteil als BOTTOM simulieren kann
       INSERT is_cand-guid_hu INTO TABLE mt_sim_deleted.
+      " Zähler und LB-Puffer wie im Echtlauf führen: eine LB, die zwei Pool-HUs
+      " betrifft (Quelle + Ziel), wird so auch im Test nur einmal gezählt
+      ms_stats-wt_cancelled += lines( lt_tanum ).
+      ms_stats-hu_deleted   += 1.
+      remove_cancelled_wts( lt_tanum ).
       rv_deleted = abap_true.
       RETURN.
     ENDIF.
