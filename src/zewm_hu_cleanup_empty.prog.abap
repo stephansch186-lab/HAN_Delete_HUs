@@ -255,6 +255,13 @@ CLASS lcl_hu_cleanup IMPLEMENTATION.
               |Werktage LB { mv_days_lb }, Testmodus { mv_test }, | &&
               |HU-Selektion { lines( mt_r_huident ) } Zeile(n)| ).
 
+    " Negative Werktage würden den Stichtag in die Zukunft legen → junge HUs würden
+    " gelöscht. Deshalb hier abbrechen, bevor irgendetwas selektiert wird.
+    IF mv_days_hu < 0 OR mv_days_lb < 0.
+      log_error( |Werktage dürfen nicht negativ sein (HU { mv_days_hu }, LB { mv_days_lb }). Abbruch.| ).
+      RETURN.
+    ENDIF.
+
     ms_cutoff = determine_cutoff_dates( ).
     log_info( |Stichtag HU-Änderung <= { ms_cutoff-hu DATE = USER }, | &&
               |Stichtag LB-Anlage <= { ms_cutoff-lb DATE = USER }| ).
@@ -1022,13 +1029,6 @@ CLASS lcl_hu_cleanup IMPLEMENTATION.
   ENDMETHOD.
 
 ENDCLASS.
-
-
-AT SELECTION-SCREEN.
-  " Negative Werktage würden den Stichtag in die Zukunft legen → junge HUs würden gelöscht
-  IF p_dhu < 0 OR p_dlb < 0.
-    MESSAGE e001(zewm_hu_cleanup).
-  ENDIF.
 
 
 START-OF-SELECTION.
