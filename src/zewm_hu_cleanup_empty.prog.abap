@@ -907,16 +907,31 @@ CLASS lcl_hu_cleanup IMPLEMENTATION.
 
     TRY.
         /scwm/cl_wm_packing=>get_instance( IMPORTING eo_instance = DATA(lo_pack) ).
-        lo_pack->init( iv_lgnum = mv_lgnum ).
-
-        CALL FUNCTION '/SCWM/TO_INIT_NEW'
-          EXPORTING
-            iv_lgnum = mv_lgnum.
 
       CATCH /scwm/cx_basics INTO DATA(lx_basics).
-        rs_result = VALUE #( ok = abap_false text = |Init Packing-API: { lx_basics->get_text( ) }| ).
+        rs_result = VALUE #( ok = abap_false text = |Packing-Instanz: { lx_basics->get_text( ) }| ).
         RETURN.
     ENDTRY.
+
+    " INIT hat klassische Ausnahmen – ohne EXCEPTIONS-Zusatz würde ein Fehler hier
+    " den ganzen Lauf mit Kurzdump beenden statt nur diese HU zu überspringen
+    lo_pack->init(
+      EXPORTING
+        iv_lgnum = mv_lgnum
+      EXCEPTIONS
+        error    = 1
+        OTHERS   = 2 ).
+
+    IF sy-subrc <> 0.
+      lv_subrc = sy-subrc.
+      lv_msg   = get_sy_message_text( ).
+      rs_result = VALUE #( ok = abap_false text = |INIT (SY-SUBRC { lv_subrc }): { lv_msg }| ).
+      RETURN.
+    ENDIF.
+
+    CALL FUNCTION '/SCWM/TO_INIT_NEW'
+      EXPORTING
+        iv_lgnum = mv_lgnum.
 
     lo_pack->delete_hu(
       EXPORTING
